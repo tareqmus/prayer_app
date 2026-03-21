@@ -1,3 +1,4 @@
+import 'dart:typed_data';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:timezone/timezone.dart' as tz;
 import 'package:intl/intl.dart';
@@ -18,6 +19,39 @@ class NotificationService {
     'Maghrib': 4,
     'Isha': 5,
   };
+
+  // Shared notification details — channel v2 forces Android to register a
+  // fresh channel with explicit sound + vibration (channel settings are
+  // immutable once created, so a new ID is required to pick up changes).
+  AndroidNotificationDetails get _androidDetails => AndroidNotificationDetails(
+        'prayer_channel_v3',
+        'Prayer Times',
+        channelDescription: 'Reminders for each prayer time',
+        importance: Importance.high,
+        priority: Priority.high,
+        playSound: true,
+        sound: const RawResourceAndroidNotificationSound('duaa'),
+        enableVibration: true,
+        vibrationPattern: Int64List.fromList([0, 500, 200, 500]),
+        actions: const [
+          AndroidNotificationAction(
+            'dismiss',
+            'Dismiss',
+            cancelNotification: true,
+          ),
+        ],
+      );
+
+  static const DarwinNotificationDetails _darwinDetails =
+      DarwinNotificationDetails(
+    presentAlert: true,
+    presentSound: true,
+    sound: 'duaa.mp3',
+    categoryIdentifier: 'prayer_category',
+  );
+
+  NotificationDetails get _notifDetails =>
+      NotificationDetails(android: _androidDetails, iOS: _darwinDetails);
 
   Future<void> initialize() async {
     const androidSettings =
@@ -67,9 +101,7 @@ class NotificationService {
 
     await _plugin.cancel(id);
 
-    // Strip any timezone suffix like " (+03)"
     final cleanTime = rawTime24.split(' ').first;
-
     final parts = cleanTime.split(':');
     if (parts.length < 2) return;
     final hour = int.tryParse(parts[0]);
@@ -87,33 +119,31 @@ class NotificationService {
       minute,
     );
 
-    // Don't schedule if the time has already passed today
     if (scheduledDate.isBefore(now)) return;
-
-    const androidDetails = AndroidNotificationDetails(
-      'prayer_channel',
-      'Prayer Times',
-      channelDescription: 'Reminders for each prayer time',
-      importance: Importance.high,
-      priority: Priority.high,
-    );
-
-    const darwinDetails = DarwinNotificationDetails(
-      presentAlert: true,
-      presentSound: true,
-    );
-
-    const notifDetails = NotificationDetails(
-      android: androidDetails,
-      iOS: darwinDetails,
-    );
 
     await _scheduleWithFallback(
       id: id,
       title: '$prayerName Prayer',
-      body: 'It\'s time for $prayerName. Prayer time is ${_formatTime(hour, minute)}.',
+      body:
+          'It\'s time for $prayerName. Prayer time is ${_formatTime(hour, minute)}.',
       scheduledDate: scheduledDate,
-      details: notifDetails,
+      details: _notifDetails,
+    );
+  }
+
+  Future<void> scheduleTestNotification({int secondsFromNow = 10}) async {
+    const id = 99;
+    await _plugin.cancel(id);
+
+    final scheduled =
+        tz.TZDateTime.now(tz.local).add(Duration(seconds: secondsFromNow));
+
+    await _scheduleWithFallback(
+      id: id,
+      title: 'Test Notification',
+      body: 'Your prayer notifications are working correctly!',
+      scheduledDate: scheduled,
+      details: _notifDetails,
     );
   }
 
@@ -132,7 +162,7 @@ class NotificationService {
             UILocalNotificationDateInterpretation.absoluteTime,
       );
     } catch (e) {
-      // Exact alarms not permitted — fall back to inexact (fires within a few minutes)
+      // Exact alarms not permitted — fall back to inexact
       await _plugin.zonedSchedule(
         id, title, body, scheduledDate, details,
         androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
@@ -140,35 +170,6 @@ class NotificationService {
             UILocalNotificationDateInterpretation.absoluteTime,
       );
     }
-  }
-
-  Future<void> scheduleTestNotification({int secondsFromNow = 10}) async {
-    const id = 99;
-    await _plugin.cancel(id);
-
-    final scheduled = tz.TZDateTime.now(tz.local)
-        .add(Duration(seconds: secondsFromNow));
-
-    const androidDetails = AndroidNotificationDetails(
-      'prayer_channel',
-      'Prayer Times',
-      channelDescription: 'Reminders for each prayer time',
-      importance: Importance.high,
-      priority: Priority.high,
-    );
-
-    const darwinDetails = DarwinNotificationDetails(
-      presentAlert: true,
-      presentSound: true,
-    );
-
-    await _scheduleWithFallback(
-      id: id,
-      title: 'Test Notification',
-      body: 'Your prayer notifications are working correctly!',
-      scheduledDate: scheduled,
-      details: const NotificationDetails(android: androidDetails, iOS: darwinDetails),
-    );
   }
 
   Future<void> cancelPrayerNotification(String prayerName) async {
