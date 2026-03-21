@@ -17,6 +17,10 @@ dependencies:
   flutter_compass: ^0.8.1
   intl: ^0.20.1
   geocoding: ^3.0.0
+  flutter_local_notifications: ^18.0.0
+  shared_preferences: ^2.3.3
+  timezone: ^0.9.4
+  flutter_timezone: ^1.0.8
 
 dev_dependencies:
   flutter_test:

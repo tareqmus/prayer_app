@@ -1,8 +1,17 @@
 import 'package:flutter/material.dart';
+import 'package:timezone/data/latest.dart' as tz;
+import 'package:flutter_timezone/flutter_timezone.dart';
+import 'package:timezone/timezone.dart' as tz_loc;
+import 'notification_service.dart';
 import 'prayertimesscreen.dart';
 import 'qiblacompassscreen.dart';
 
-void main() {
+void main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  tz.initializeTimeZones();
+  final String tzName = await FlutterTimezone.getLocalTimezone();
+  tz_loc.setLocalLocation(tz_loc.getLocation(tzName));
+  await NotificationService().initialize();
   runApp(const MyApp());
 }
 
