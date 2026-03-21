@@ -11,6 +11,7 @@ class NotificationService {
   final FlutterLocalNotificationsPlugin _plugin =
       FlutterLocalNotificationsPlugin();
 
+  // Legacy flat IDs (0–5) — kept for cancellation of pre-migration alarms.
   static const Map<String, int> _prayerIds = {
     'Fajr': 0,
     'Sunrise': 1,
@@ -20,9 +21,21 @@ class NotificationService {
     'Isha': 5,
   };
 
-  // Shared notification details — channel v2 forces Android to register a
-  // fresh channel with explicit sound + vibration (channel settings are
-  // immutable once created, so a new ID is required to pick up changes).
+  // Epoch for computing unique per-day notification IDs.
+  // Formula: dayOffset * 10 + prayerIndex  (test notification uses ID 99)
+  static final _idEpoch = DateTime(2026, 1, 1);
+
+  static int _notificationIdForDate(String prayerName, DateTime date) {
+    final dayOffset = date
+        .difference(_idEpoch)
+        .inDays;
+    return dayOffset * 10 + (_prayerIds[prayerName] ?? 0);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Notification details
+  // ---------------------------------------------------------------------------
+
   AndroidNotificationDetails get _androidDetails => AndroidNotificationDetails(
         'prayer_channel_v3',
         'Prayer Times',
@@ -52,6 +65,10 @@ class NotificationService {
 
   NotificationDetails get _notifDetails =>
       NotificationDetails(android: _androidDetails, iOS: _darwinDetails);
+
+  // ---------------------------------------------------------------------------
+  // Initialisation
+  // ---------------------------------------------------------------------------
 
   Future<void> initialize() async {
     const androidSettings =
@@ -92,6 +109,12 @@ class NotificationService {
     return granted;
   }
 
+  // ---------------------------------------------------------------------------
+  // Schedule — single day (legacy / same-day toggle path)
+  // ---------------------------------------------------------------------------
+
+  /// Schedules a notification for [prayerName] on **today** only.
+  /// Kept for backward compatibility with the toggle-on path.
   Future<void> schedulePrayerNotification({
     required String prayerName,
     required String rawTime24,
@@ -131,6 +154,96 @@ class NotificationService {
     );
   }
 
+  // ---------------------------------------------------------------------------
+  // Schedule — specific date (multi-day path)
+  // ---------------------------------------------------------------------------
+
+  /// Schedules a notification for [prayerName] on the given [date].
+  /// Uses an epoch-based ID so each day × prayer combination is unique.
+  Future<void> schedulePrayerNotificationForDate({
+    required String prayerName,
+    required String rawTime24,
+    required DateTime date,
+  }) async {
+    final cleanTime = rawTime24.split(' ').first;
+    final parts = cleanTime.split(':');
+    if (parts.length < 2) return;
+    final hour = int.tryParse(parts[0]);
+    final minute = int.tryParse(parts[1]);
+    if (hour == null || minute == null) return;
+
+    final location = tz.local;
+    final scheduledDate = tz.TZDateTime(
+      location,
+      date.year,
+      date.month,
+      date.day,
+      hour,
+      minute,
+    );
+
+    if (scheduledDate.isBefore(tz.TZDateTime.now(location))) return;
+
+    final id = _notificationIdForDate(prayerName, date);
+
+    await _scheduleWithFallback(
+      id: id,
+      title: '$prayerName Prayer',
+      body:
+          'It\'s time for $prayerName. Prayer time is ${_formatTime(hour, minute)}.',
+      scheduledDate: scheduledDate,
+      details: _notifDetails,
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Cancel
+  // ---------------------------------------------------------------------------
+
+  /// Cancels today's notification for [prayerName] (legacy flat ID).
+  Future<void> cancelPrayerNotification(String prayerName) async {
+    final id = _prayerIds[prayerName];
+    if (id != null) await _plugin.cancel(id);
+  }
+
+  /// Cancels all future prayer notifications across a 35-day window,
+  /// including legacy flat IDs 0–5 from before the multi-day migration.
+  Future<void> cancelAllFuturePrayerNotifications() async {
+    // Cancel legacy flat IDs
+    for (final id in _prayerIds.values) {
+      await _plugin.cancel(id);
+    }
+
+    // Cancel epoch-based IDs for the next 35 days
+    final today = DateTime.now();
+    for (var i = 0; i <= 35; i++) {
+      final day = today.add(Duration(days: i));
+      for (final name in _prayerIds.keys) {
+        await _plugin.cancel(_notificationIdForDate(name, day));
+      }
+    }
+  }
+
+  /// Cancels all future notifications for a single [prayerName] across
+  /// a 35-day window.
+  Future<void> cancelAllFuturePrayerNotificationsForPrayer(
+      String prayerName) async {
+    // Cancel legacy flat ID
+    final flatId = _prayerIds[prayerName];
+    if (flatId != null) await _plugin.cancel(flatId);
+
+    // Cancel epoch-based IDs
+    final today = DateTime.now();
+    for (var i = 0; i <= 35; i++) {
+      final day = today.add(Duration(days: i));
+      await _plugin.cancel(_notificationIdForDate(prayerName, day));
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Test notification
+  // ---------------------------------------------------------------------------
+
   Future<void> scheduleTestNotification({int secondsFromNow = 10}) async {
     const id = 99;
     await _plugin.cancel(id);
@@ -146,6 +259,10 @@ class NotificationService {
       details: _notifDetails,
     );
   }
+
+  // ---------------------------------------------------------------------------
+  // Internal helpers
+  // ---------------------------------------------------------------------------
 
   Future<void> _scheduleWithFallback({
     required int id,
@@ -170,11 +287,6 @@ class NotificationService {
             UILocalNotificationDateInterpretation.absoluteTime,
       );
     }
-  }
-
-  Future<void> cancelPrayerNotification(String prayerName) async {
-    final id = _prayerIds[prayerName];
-    if (id != null) await _plugin.cancel(id);
   }
 
   String _formatTime(int hour, int minute) {

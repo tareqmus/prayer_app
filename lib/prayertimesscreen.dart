@@ -7,6 +7,7 @@ import 'package:intl/intl.dart';
 import 'package:geocoding/geocoding.dart';
 import 'notification_service.dart';
 import 'notification_preferences.dart';
+import 'prayer_cache_service.dart';
 
 class PrayerTimesScreen extends StatefulWidget {
   const PrayerTimesScreen({super.key});
@@ -16,7 +17,14 @@ class PrayerTimesScreen extends StatefulWidget {
 }
 
 class _PrayerTimesScreenState extends State<PrayerTimesScreen> {
-  static const _prayerOrder = ['Fajr', 'Sunrise', 'Dhuhr', 'Asr', 'Maghrib', 'Isha'];
+  static const _prayerOrder = [
+    'Fajr',
+    'Sunrise',
+    'Dhuhr',
+    'Asr',
+    'Maghrib',
+    'Isha'
+  ];
 
   Map<String, String>? prayerTimes;
   Map<String, String>? rawPrayerTimes;
@@ -48,19 +56,9 @@ class _PrayerTimesScreenState extends State<PrayerTimesScreen> {
     if (mounted) setState(() => _notifEnabled = prefs);
   }
 
-  String _friendlyError(String raw) {
-    final msg = raw.toLowerCase();
-    if (msg.contains('permanently denied')) {
-      return 'Location permission is blocked. Enable it in Settings → Apps → Prayer → Permissions.';
-    } else if (msg.contains('permission') || msg.contains('denied')) {
-      return 'Location permission is required. Please allow it and try again.';
-    } else if (msg.contains('location services') || msg.contains('disabled')) {
-      return 'Location is turned off. Please enable it in Settings.';
-    } else if (msg.contains('failed to fetch') || msg.contains('status code') || msg.contains('socketexception')) {
-      return 'Couldn\'t load prayer times. Check your internet connection.';
-    }
-    return 'Something went wrong. Please try again.';
-  }
+  // ---------------------------------------------------------------------------
+  // Fetch prayer times — cache-first, network fallback
+  // ---------------------------------------------------------------------------
 
   Future<void> _fetchPrayerTimes() async {
     if (mounted) {
@@ -72,68 +70,102 @@ class _PrayerTimesScreenState extends State<PrayerTimesScreen> {
     }
 
     try {
-      Position position = await _determinePosition();
+      final position = await _determinePosition();
 
+      // ── Phase A: try cache ────────────────────────────────────────────────
+      if (await PrayerCacheService.isCacheValid(
+          position.latitude, position.longitude)) {
+        final todayTimings =
+            await PrayerCacheService.getTimingsForDate(DateTime.now());
+        if (todayTimings != null) {
+          _applyTimings(todayTimings);
+          await _scheduleAllDaysFromCache();
+          return;
+        }
+      }
+
+      // ── Phase B: network fetch ────────────────────────────────────────────
       if (mounted) setState(() => _loadingMessage = 'Calculating prayer times...');
 
+      // Reverse-geocode for display name
       final placemarks = await placemarkFromCoordinates(
         position.latitude,
         position.longitude,
       );
+      if (placemarks.isNotEmpty) {
+        final place = placemarks[0];
+        if (mounted) {
+          setState(() =>
+              location = '${place.locality}, ${place.administrativeArea}');
+        }
+      }
 
-      if (placemarks.isEmpty) throw Exception('Could not determine your location name.');
+      // Fetch current month + next month if we're within 7 days of month end
+      final now = DateTime.now();
+      final daysInMonth = DateTime(now.year, now.month + 1, 0).day;
+      final daysLeft = daysInMonth - now.day;
 
-      final Placemark place = placemarks[0];
-      location = "${place.locality}, ${place.administrativeArea}";
+      Uri uriForMonth(int y, int m) => Uri.parse(
+            'https://api.aladhan.com/v1/calendar/$y/$m'
+            '?latitude=${position.latitude}'
+            '&longitude=${position.longitude}'
+            '&method=2',
+          );
 
-      final response = await http.get(
-        Uri.parse(
-          'https://api.aladhan.com/v1/timings?latitude=${position.latitude}&longitude=${position.longitude}&method=2',
-        ),
+      final futures = <Future<http.Response>>[
+        http.get(uriForMonth(now.year, now.month)),
+      ];
+      if (daysLeft < 7) {
+        final next = DateTime(now.year, now.month + 1, 1);
+        futures.add(http.get(uriForMonth(next.year, next.month)));
+      }
+
+      final responses = await Future.wait(futures);
+
+      final combined = <Map<String, dynamic>>[];
+      for (final res in responses) {
+        if (res.statusCode == 200) {
+          final body = jsonDecode(res.body);
+          final data = body['data'] as List<dynamic>?;
+          if (data != null) {
+            combined.addAll(data.cast<Map<String, dynamic>>());
+          }
+        }
+      }
+
+      if (combined.isEmpty) {
+        throw Exception('Failed to fetch prayer times from server.');
+      }
+
+      // Persist to cache
+      await PrayerCacheService.saveCalendarData(
+        position.latitude,
+        position.longitude,
+        combined,
       );
 
-      if (response.statusCode == 200) {
-        final data = jsonDecode(response.body);
+      // Find today's entry for immediate UI display
+      final todayKey = DateFormat('yyyy-MM-dd').format(now);
+      final todayEntry = combined.firstWhere(
+        (e) {
+          final raw = e['date']?['gregorian']?['date'] as String?;
+          if (raw == null) return false;
+          final p = raw.split('-');
+          return p.length == 3 && '${p[2]}-${p[1]}-${p[0]}' == todayKey;
+        },
+        orElse: () => combined.first,
+      );
 
-        if (data['data'] != null && data['data']['timings'] != null) {
-          final timings = Map<String, String>.from(data['data']['timings']);
-
-          final raw = _filterByKeys(timings);
-
-          final formattedTimings = raw.map((key, value) {
-            try {
-              final cleanValue = value.split(' ').first;
-              final time = DateFormat("HH:mm").parse(cleanValue);
-              return MapEntry(key, DateFormat('hh:mm a').format(time));
-            } catch (e) {
-              return MapEntry(key, value);
-            }
-          });
-
-          if (mounted) {
-            setState(() {
-              rawPrayerTimes = raw;
-              prayerTimes = formattedTimings;
-              isLoading = false;
-            });
-          }
-
-          _startCountdown();
-
-          for (final entry in raw.entries) {
-            if (_notifEnabled[entry.key] == true) {
-              await NotificationService().schedulePrayerNotification(
-                prayerName: entry.key,
-                rawTime24: entry.value,
-              );
-            }
-          }
-        } else {
-          throw Exception('Unexpected response from prayer times service.');
-        }
-      } else {
-        throw Exception('Failed to fetch prayer times. Status code: ${response.statusCode}');
+      final timingsRaw =
+          Map<String, dynamic>.from(todayEntry['timings'] as Map);
+      final filtered = <String, String>{};
+      for (final key in ['Fajr', 'Sunrise', 'Dhuhr', 'Asr', 'Maghrib', 'Isha']) {
+        final v = timingsRaw[key] as String?;
+        if (v != null) filtered[key] = v.split(' ').first;
       }
+
+      _applyTimings(filtered);
+      await _scheduleAllDaysFromCache();
     } catch (e) {
       if (mounted) {
         setState(() {
@@ -143,6 +175,82 @@ class _PrayerTimesScreenState extends State<PrayerTimesScreen> {
       }
     }
   }
+
+  /// Populate UI state from a raw 24-hour timings map.
+  void _applyTimings(Map<String, String> raw) {
+    final formatted = raw.map((key, value) {
+      try {
+        final time = DateFormat('HH:mm').parse(value);
+        return MapEntry(key, DateFormat('hh:mm a').format(time));
+      } catch (_) {
+        return MapEntry(key, value);
+      }
+    });
+
+    if (mounted) {
+      setState(() {
+        rawPrayerTimes = raw;
+        prayerTimes = formatted;
+        isLoading = false;
+      });
+    }
+    _startCountdown();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Multi-day notification scheduling
+  // ---------------------------------------------------------------------------
+
+  /// Cancels all pending prayer notifications then reschedules for every
+  /// cached future day where the user has a prayer toggled on.
+  Future<void> _scheduleAllDaysFromCache() async {
+    final cachedDates = await PrayerCacheService.getCachedDates();
+    final prefs = await NotificationPreferences.loadAll();
+    await NotificationService().cancelAllFuturePrayerNotifications();
+
+    final today = DateTime.now();
+    final todayMidnight = DateTime(today.year, today.month, today.day);
+
+    for (final date in cachedDates) {
+      if (date.isBefore(todayMidnight)) continue;
+      final timings = await PrayerCacheService.getTimingsForDate(date);
+      if (timings == null) continue;
+
+      for (final entry in timings.entries) {
+        if (prefs[entry.key] == true) {
+          await NotificationService().schedulePrayerNotificationForDate(
+            prayerName: entry.key,
+            rawTime24: entry.value,
+            date: date,
+          );
+        }
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Toggle handler
+  // ---------------------------------------------------------------------------
+
+  Future<void> _onToggleNotification(String prayerName, bool newValue) async {
+    if (newValue) await NotificationService().requestPermissions();
+
+    await NotificationPreferences.save(prayerName, newValue);
+    if (mounted) setState(() => _notifEnabled[prayerName] = newValue);
+
+    if (newValue) {
+      // Reschedule this prayer for all cached future days
+      await _scheduleAllDaysFromCache();
+    } else {
+      // Cancel this prayer for all future days
+      await NotificationService()
+          .cancelAllFuturePrayerNotificationsForPrayer(prayerName);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Location
+  // ---------------------------------------------------------------------------
 
   Future<Position> _determinePosition() async {
     bool serviceEnabled;
@@ -170,12 +278,9 @@ class _PrayerTimesScreenState extends State<PrayerTimesScreen> {
     );
   }
 
-  Map<String, String> _filterByKeys(Map<String, String> timings) {
-    const keysToShow = {'Fajr', 'Sunrise', 'Dhuhr', 'Asr', 'Maghrib', 'Isha'};
-    return Map.fromEntries(
-      timings.entries.where((entry) => keysToShow.contains(entry.key)),
-    );
-  }
+  // ---------------------------------------------------------------------------
+  // Countdown
+  // ---------------------------------------------------------------------------
 
   void _startCountdown() {
     _countdownTimer?.cancel();
@@ -219,7 +324,9 @@ class _PrayerTimesScreenState extends State<PrayerTimesScreen> {
     final fajrRaw = raw['Fajr']?.split(' ').first ?? '00:00';
     final fajrParts = fajrRaw.split(':');
     final tomorrow = DateTime(
-      now.year, now.month, now.day + 1,
+      now.year,
+      now.month,
+      now.day + 1,
       int.tryParse(fajrParts[0]) ?? 0,
       int.tryParse(fajrParts[1]) ?? 0,
     );
@@ -227,10 +334,43 @@ class _PrayerTimesScreenState extends State<PrayerTimesScreen> {
     _timeUntilNext = tomorrow.difference(now);
   }
 
+  // ---------------------------------------------------------------------------
+  // Helpers
+  // ---------------------------------------------------------------------------
+
+  String _friendlyError(String raw) {
+    final msg = raw.toLowerCase();
+    if (msg.contains('permanently denied')) {
+      return 'Location permission is blocked. Enable it in Settings → Apps → Prayer → Permissions.';
+    } else if (msg.contains('permission') || msg.contains('denied')) {
+      return 'Location permission is required. Please allow it and try again.';
+    } else if (msg.contains('location services') || msg.contains('disabled')) {
+      return 'Location is turned off. Please enable it in Settings.';
+    } else if (msg.contains('failed to fetch') ||
+        msg.contains('status code') ||
+        msg.contains('socketexception')) {
+      return 'Couldn\'t load prayer times. Check your internet connection.';
+    }
+    return 'Something went wrong. Please try again.';
+  }
+
+  Map<String, String> _filterByKeys(Map<String, String> timings) {
+    const keysToShow = {'Fajr', 'Sunrise', 'Dhuhr', 'Asr', 'Maghrib', 'Isha'};
+    return Map.fromEntries(
+      timings.entries.where((e) => keysToShow.contains(e.key)),
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // UI
+  // ---------------------------------------------------------------------------
+
   Widget _buildCountdownBanner() {
     final h = _timeUntilNext.inHours;
-    final m = _timeUntilNext.inMinutes.remainder(60).toString().padLeft(2, '0');
-    final s = _timeUntilNext.inSeconds.remainder(60).toString().padLeft(2, '0');
+    final m =
+        _timeUntilNext.inMinutes.remainder(60).toString().padLeft(2, '0');
+    final s =
+        _timeUntilNext.inSeconds.remainder(60).toString().padLeft(2, '0');
     final timeStr = h > 0 ? '$h:$m:$s' : '$m:$s';
 
     return Card(
@@ -319,25 +459,6 @@ class _PrayerTimesScreenState extends State<PrayerTimesScreen> {
     );
   }
 
-  Future<void> _onToggleNotification(String prayerName, bool newValue) async {
-    if (newValue) {
-      await NotificationService().requestPermissions();
-    }
-
-    await NotificationPreferences.save(prayerName, newValue);
-    if (mounted) setState(() => _notifEnabled[prayerName] = newValue);
-
-    final raw24 = rawPrayerTimes?[prayerName];
-    if (newValue && raw24 != null) {
-      await NotificationService().schedulePrayerNotification(
-        prayerName: prayerName,
-        rawTime24: raw24,
-      );
-    } else {
-      await NotificationService().cancelPrayerNotification(prayerName);
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -355,13 +476,16 @@ class _PrayerTimesScreenState extends State<PrayerTimesScreen> {
                 await NotificationService().scheduleTestNotification();
                 messenger.showSnackBar(
                   const SnackBar(
-                    content: Text('Test notification fires in 10 seconds. Lock your screen!'),
+                    content: Text(
+                        'Test notification fires in 10 seconds. Lock your screen!'),
                     duration: Duration(seconds: 4),
                   ),
                 );
               } catch (e) {
                 messenger.showSnackBar(
-                  SnackBar(content: Text('Error: $e'), backgroundColor: Colors.red),
+                  SnackBar(
+                      content: Text('Error: $e'),
+                      backgroundColor: Colors.red),
                 );
               }
             },
@@ -391,7 +515,8 @@ class _PrayerTimesScreenState extends State<PrayerTimesScreen> {
                             ),
                           ),
                         ..._filterByKeys(prayerTimes!).entries.map((entry) {
-                          final isEnabled = _notifEnabled[entry.key] ?? false;
+                          final isEnabled =
+                              _notifEnabled[entry.key] ?? false;
                           final isNext = entry.key == _nextPrayerName;
                           return Card(
                             elevation: 4,
@@ -414,14 +539,16 @@ class _PrayerTimesScreenState extends State<PrayerTimesScreen> {
                                   isEnabled
                                       ? Icons.notifications_active
                                       : Icons.notifications_off,
-                                  color:
-                                      isEnabled ? Colors.white : Colors.grey,
+                                  color: isEnabled
+                                      ? Colors.white
+                                      : Colors.grey,
                                 ),
                                 tooltip: isEnabled
                                     ? 'Disable notification'
                                     : 'Enable notification',
                                 onPressed: () =>
-                                    _onToggleNotification(entry.key, !isEnabled),
+                                    _onToggleNotification(
+                                        entry.key, !isEnabled),
                               ),
                             ),
                           );
