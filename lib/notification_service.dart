@@ -1,4 +1,5 @@
 import 'dart:typed_data';
+import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:timezone/timezone.dart' as tz;
 import 'package:intl/intl.dart';
@@ -10,6 +11,9 @@ class NotificationService {
 
   final FlutterLocalNotificationsPlugin _plugin =
       FlutterLocalNotificationsPlugin();
+
+  static const MethodChannel _batteryChannel =
+      MethodChannel('prayer_app/battery');
 
   // Legacy flat IDs (0–5) — kept for cancellation of pre-migration alarms.
   static const Map<String, int> _prayerIds = {
@@ -107,6 +111,22 @@ class NotificationService {
           false;
     }
     return granted;
+  }
+
+  /// Android only. Opens the system dialog to exempt this app from battery
+  /// optimization (Doze mode), which is required for exact alarms to fire
+  /// reliably when the app is closed. Safe to call on iOS — the channel is
+  /// simply not present and the PlatformException is swallowed.
+  Future<void> requestBatteryOptimizationExemption() async {
+    try {
+      final bool isIgnoring =
+          await _batteryChannel.invokeMethod('isIgnoringBatteryOptimizations');
+      if (!isIgnoring) {
+        await _batteryChannel.invokeMethod('requestIgnoreBatteryOptimizations');
+      }
+    } on PlatformException {
+      // Not on Android or channel unavailable — ignore silently.
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -278,8 +298,13 @@ class NotificationService {
         uiLocalNotificationDateInterpretation:
             UILocalNotificationDateInterpretation.absoluteTime,
       );
-    } catch (e) {
-      // Exact alarms not permitted — fall back to inexact
+    } on PlatformException {
+      // Exact alarms not permitted — prompt user to grant via settings
+      final android = _plugin.resolvePlatformSpecificImplementation<
+          AndroidFlutterLocalNotificationsPlugin>();
+      await android?.requestExactAlarmsPermission();
+
+      // Still register inexact so the alarm isn't lost entirely
       await _plugin.zonedSchedule(
         id, title, body, scheduledDate, details,
         androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
