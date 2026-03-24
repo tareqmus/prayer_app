@@ -16,7 +16,8 @@ class PrayerTimesScreen extends StatefulWidget {
   _PrayerTimesScreenState createState() => _PrayerTimesScreenState();
 }
 
-class _PrayerTimesScreenState extends State<PrayerTimesScreen> {
+class _PrayerTimesScreenState extends State<PrayerTimesScreen>
+    with WidgetsBindingObserver {
   static const _prayerOrder = [
     'Fajr',
     'Sunrise',
@@ -41,14 +42,23 @@ class _PrayerTimesScreenState extends State<PrayerTimesScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _loadPreferences();
     _fetchPrayerTimes();
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _countdownTimer?.cancel();
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && rawPrayerTimes != null) {
+      _startCountdown();
+    }
   }
 
   Future<void> _loadPreferences() async {
@@ -233,7 +243,10 @@ class _PrayerTimesScreenState extends State<PrayerTimesScreen> {
   // ---------------------------------------------------------------------------
 
   Future<void> _onToggleNotification(String prayerName, bool newValue) async {
-    if (newValue) await NotificationService().requestPermissions();
+    if (newValue) {
+      await NotificationService().requestPermissions();
+      await NotificationService().requestBatteryOptimizationExemption();
+    }
 
     await NotificationPreferences.save(prayerName, newValue);
     if (mounted) setState(() => _notifEnabled[prayerName] = newValue);
@@ -287,13 +300,7 @@ class _PrayerTimesScreenState extends State<PrayerTimesScreen> {
     _updateNextPrayer();
     _countdownTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!mounted) return;
-      setState(() {
-        if (_timeUntilNext.inSeconds > 0) {
-          _timeUntilNext -= const Duration(seconds: 1);
-        } else {
-          _updateNextPrayer();
-        }
-      });
+      setState(() => _updateNextPrayer());
     });
   }
 
@@ -473,6 +480,7 @@ class _PrayerTimesScreenState extends State<PrayerTimesScreen> {
               final messenger = ScaffoldMessenger.of(context);
               try {
                 await NotificationService().requestPermissions();
+                await NotificationService().requestBatteryOptimizationExemption();
                 await NotificationService().scheduleTestNotification();
                 messenger.showSnackBar(
                   const SnackBar(
